@@ -1,0 +1,5 @@
+*.env
+!*.example.env
+*.log
+*.7z
+.DS_Store

@@ -1,0 +1,210 @@
+#!/bin/bash
+set -u
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=config
+source "$SCRIPT_DIR/config"
+
+FAST_MODE=0
+WATCH_MODE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        -f|--fast) FAST_MODE=1 ;;
+        -w|--watch) WATCH_MODE=1 ;;
+        -h|--help)
+            echo "Usage: dps [-f|--fast] [-w|--watch]"
+            echo "  -f, --fast   Skip live CPU/RAM stats for instant output"
+            echo "  -w, --watch  Refresh live every 2 seconds (Ctrl+C to exit)"
+            exit 0
+            ;;
+    esac
+done
+
+parse_ports() {
+    local raw="$1"
+    local -a mapped=() intern=()
+    local -A seen_m=() seen_i=()
+    local item port
+
+    IFS=',' read -ra items <<< "$raw"
+    for item in "${items[@]}"; do
+        item="${item#"${item%%[![:space:]]*}"}"
+        if [[ "$item" =~ ([0-9]+(-[0-9]+)?)\-\> ]]; then
+            port="${BASH_REMATCH[1]}"
+            if [ -z "${seen_m[$port]:-}" ]; then
+                seen_m["$port"]=1
+                mapped+=("$port")
+            fi
+        elif [[ "$item" =~ ^([0-9]+)/ ]]; then
+            port="${BASH_REMATCH[1]}"
+            if [ -z "${seen_i[$port]:-}" ]; then
+                seen_i["$port"]=1
+                intern+=("$port")
+            fi
+        fi
+    done
+
+    if [ "${#mapped[@]}" -gt 0 ]; then
+        local out="${mapped[0]}" i
+        for ((i=1; i<${#mapped[@]}; i++)); do out+=", ${mapped[$i]}"; done
+        REPLY="M:$out"
+    elif [ "${#intern[@]}" -gt 0 ]; then
+        local out="${intern[0]}" i
+        for ((i=1; i<${#intern[@]}; i++)); do out+=", ${intern[$i]}"; done
+        REPLY="I:$out"
+    else
+        REPLY="N:-"
+    fi
+}
+
+TMP_PS=""
+cleanup() {
+    [ -n "$TMP_PS" ] && rm -f "$TMP_PS"
+    [ "$WATCH_MODE" -eq 1 ] && tput cnorm 2>/dev/null || true
+}
+trap cleanup EXIT INT TERM
+
+render_dps() {
+    declare -A mem_map cpu_map
+    local total_mem_fmt="0.0 MB" total_cpu="0.00"
+
+    TMP_PS=$(mktemp)
+    docker ps -a --format '{{.Names}}|{{.Status}}|{{.Ports}}|{{.Label "dev.dozzle.url"}}' 2>/dev/null | sort -t'|' -k1,1 > "$TMP_PS" &
+    local ps_pid=$!
+
+    if [ "$FAST_MODE" -eq 0 ]; then
+        while IFS=$'\t' read -r tag col1 col2; do
+            if [ "$tag" = "ROW" ]; then
+                mem_map["$col1"]="$col2"
+            elif [ "$tag" = "CPU" ]; then
+                cpu_map["$col1"]="$col2"
+            elif [ "$tag" = "TOT" ]; then
+                total_mem_fmt="$col1"
+                total_cpu="$col2"
+            fi
+        done < <(docker stats --no-stream --format '{{.Name}}\t{{.MemUsage}}\t{{.CPUPerc}}' 2>/dev/null | awk -F'\t' '{
+            split($2, m, " ")
+            raw = m[1]
+            val = raw + 0
+            unit = match(raw, /[A-Za-z]+$/) ? substr(raw, RSTART) : ""
+            if (unit == "GiB" || unit == "GB")      { mb = val * 1024;    fmt = sprintf("%.1f GB", val) }
+            else if (unit == "MiB" || unit == "MB") { mb = val;           fmt = sprintf("%.1f MB", val) }
+            else if (unit == "KiB" || unit == "KB") { mb = val / 1024;    fmt = sprintf("%.0f KB", val) }
+            else                                    { mb = val / 1048576; fmt = sprintf("%.0f B", val) }
+            c = $3; gsub(/%/, "", c); c_num = c + 0
+            tot_mb += mb; tot_cpu += c_num
+            printf "ROW\t%s\t%s\n", $1, fmt
+            printf "CPU\t%s\t%s\n", $1, $3
+        } END {
+            if (tot_mb >= 1024) mem_tot = sprintf("%.2f GB", tot_mb / 1024)
+            else mem_tot = sprintf("%.1f MB", tot_mb)
+            printf "TOT\t%s\t%.2f\n", mem_tot, tot_cpu
+        }')
+    fi
+
+    wait "$ps_pid" 2>/dev/null
+    local rows
+    rows=$(<"$TMP_PS")
+    rm -f "$TMP_PS"
+    TMP_PS=""
+
+    local output="" hdr=""
+    local total_c=0 running_c=0 unhealthy_c=0
+    local divider="${DIM}${DIVIDER_114}${NC}"
+
+    printf -v hdr "${BOLD}%-23s %-21s %-7s %-9s %-10s %s${NC}" "CONTAINER" "STATUS" "CPU" "MEMORY" "PORTS" "URL / DOMAIN"
+    output+="${hdr}"$'\n'"${divider}"$'\n'
+
+    while IFS='|' read -r name status ports url; do
+        [ -z "$name" ] && continue
+        ((total_c++))
+
+        shorten_docker_status "$status"
+        local clean_status="$REPLY"
+
+        local s_color="$YELLOW"
+        if [[ "$status" =~ ^Up ]]; then
+            ((running_c++))
+            if [[ "$status" =~ \(unhealthy\) ]]; then
+                s_color="$RED"
+                ((unhealthy_c++))
+            elif [[ "$status" =~ \(health:\ starting\) ]]; then
+                s_color="$YELLOW"
+            else
+                s_color="$GREEN"
+            fi
+        elif [[ "$status" =~ ^Exited|^Dead ]]; then
+            s_color="$RED"
+        fi
+
+        local status_fmt
+        printf -v status_fmt "%-21s" "${clean_status:0:21}"
+
+        local cpu_val="${cpu_map[$name]:--}"
+        local mem_val="${mem_map[$name]:--}"
+        local cpu_fmt mem_fmt cpu_color=""
+        printf -v cpu_fmt "%-7s" "$cpu_val"
+        printf -v mem_fmt "%-9s" "$mem_val"
+
+        if [[ "$cpu_val" =~ ^([0-9]+)\. ]]; then
+            local cpu_int="${BASH_REMATCH[1]}"
+            if [ "$cpu_int" -ge 80 ]; then cpu_color="$RED"
+            elif [ "$cpu_int" -ge 40 ]; then cpu_color="$YELLOW"
+            fi
+        fi
+
+        local clean_ports="-" is_mapped=0
+        if [ -n "$ports" ]; then
+            parse_ports "$ports"
+            case "${REPLY%%:*}" in
+                M) clean_ports="${REPLY#M:}"; is_mapped=1 ;;
+                I) clean_ports="${REPLY#I:}"; is_mapped=0 ;;
+                *) clean_ports="-"; is_mapped=0 ;;
+            esac
+        fi
+
+        local ports_fmt ports_colored
+        [ ${#clean_ports} -gt 10 ] && clean_ports="${clean_ports:0:9}…"
+        printf -v ports_fmt "%-10s" "$clean_ports"
+        [ "$is_mapped" -eq 1 ] && ports_colored="$ports_fmt" || ports_colored="${DIM}${ports_fmt}${NC}"
+
+        local name_fmt url_fmt
+        printf -v name_fmt "%-23s" "${name:0:23}"
+        [ -n "$url" ] && url_fmt="${CYAN}${url}${NC}" || url_fmt="${DIM}-${NC}"
+
+        output+="${CYAN}${BOLD}${name_fmt}${NC} ${s_color}${status_fmt}${NC} ${cpu_color}${cpu_fmt}${NC} ${mem_fmt} ${ports_colored} ${url_fmt}"$'\n'
+    done <<< "$rows"
+
+    output+="${divider}"$'\n'
+
+    local status_summary="${GREEN}${running_c}/${total_c} up${NC}"
+    [ "$unhealthy_c" -gt 0 ] && status_summary+=", ${RED}${unhealthy_c} unhealthy${NC}"
+
+    if [ "$FAST_MODE" -eq 0 ]; then
+        output+="  ${status_summary} ${DIM}|${NC} CPU: ${BOLD}${total_cpu}%${NC} ${DIM}|${NC} RAM: ${BOLD}${total_mem_fmt}${NC} ${DIM}| $(date '+%H:%M:%S')${NC}"$'\n'
+    else
+        output+="  ${status_summary} ${DIM}| fast mode | $(date '+%H:%M:%S')${NC}"$'\n'
+    fi
+
+    if [ "$WATCH_MODE" -eq 1 ]; then
+        printf '\033[H\033[2J%s' "$output"
+    else
+        printf '%s' "$output"
+    fi
+}
+
+if ! command -v docker >/dev/null 2>&1; then
+    step_err "Docker CLI not found."
+    exit 1
+fi
+
+if [ "$WATCH_MODE" -eq 1 ]; then
+    tput civis 2>/dev/null || true
+    while true; do
+        render_dps
+        sleep 2
+    done
+else
+    render_dps
+fi

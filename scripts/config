@@ -1,0 +1,165 @@
+#!/bin/bash
+
+RED=$'\033[0;31m'
+GREEN=$'\033[0;32m'
+YELLOW=$'\033[0;33m'
+BLUE=$'\033[0;34m'
+CYAN=$'\033[0;36m'
+BOLD=$'\033[1m'
+DIM=$'\033[2m'
+NC=$'\033[0m'
+
+CONFIG_DIR="${CONFIG_DIR:-$HOME/.config/homelab}"
+STATE_DIR="${STATE_DIR:-$HOME/.local/state/homelab}"
+LOCAL_CONFIG="$CONFIG_DIR/config.env"
+
+if [ -f "$LOCAL_CONFIG" ]; then
+    # shellcheck source=/dev/null
+    source "$LOCAL_CONFIG"
+fi
+
+: "${SERVER_NAME:=Homelab}"
+: "${DOMAIN:=example.com}"
+: "${FALLBACK_TS_IP:=}"
+
+if [ -z "${HOMELAB_DIR:-}" ]; then
+    if [ -d "$HOME/homelab/compose" ]; then
+        HOMELAB_DIR="$HOME/homelab"
+    elif [ -d "$HOME/compose" ]; then
+        HOMELAB_DIR="$HOME"
+    else
+        HOMELAB_DIR="$HOME"
+    fi
+fi
+
+: "${COMPOSE_DIR:=$HOMELAB_DIR/compose}"
+: "${DATA_DIR:=$COMPOSE_DIR/data}"
+: "${MEDIA_DIR:=$HOMELAB_DIR/media/music}"
+: "${DOWNLOAD_DIR:=$HOMELAB_DIR/downloads}"
+
+: "${BACKUP_ENV:=$CONFIG_DIR/backup.env}"
+: "${BACKUP_ROOT:=$HOME/backups}"
+: "${BACKUP_DIR:=$BACKUP_ROOT/vaultwarden}"
+: "${VAULTWARDEN_DATA:=$DATA_DIR/vaultwarden}"
+: "${BACKUP_LOG:=$STATE_DIR/backup.log}"
+: "${MAINTAIN_LOG:=$STATE_DIR/maintain.log}"
+
+if ! declare -p SERVICE_ORDER >/dev/null 2>&1; then
+    declare -ga SERVICE_ORDER=()
+fi
+
+if ! declare -p SERVICE_URLS >/dev/null 2>&1; then
+    declare -gA SERVICE_URLS=()
+fi
+
+DIVIDER_76="────────────────────────────────────────────────────────────────────────────"
+DIVIDER_114="──────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
+
+print_banner() {
+    local title="$1"
+    local width=74
+    local pad_total=$(( width - ${#title} ))
+    [ "$pad_total" -lt 0 ] && pad_total=0
+    local pad_left=$(( pad_total / 2 ))
+    local pad_right=$(( pad_total - pad_left ))
+
+    clear 2>/dev/null || echo ""
+    printf "${BLUE}${BOLD}╭──────────────────────────────────────────────────────────────────────────╮${NC}\n"
+    printf "${BLUE}${BOLD}│%*s%s%*s│${NC}\n" "$pad_left" "" "$title" "$pad_right" ""
+    printf "${BLUE}${BOLD}╰──────────────────────────────────────────────────────────────────────────╯${NC}\n"
+}
+
+print_section() {
+    echo ""
+    echo "${CYAN}${BOLD}$1${NC}"
+    echo "${DIM}${DIVIDER_76}${NC}"
+}
+
+print_footer() {
+    local label="${1:-Report Generated}"
+    echo ""
+    echo "${BLUE}${BOLD}${DIVIDER_76}${NC}"
+    printf "${DIM}  %s: %s | Host: %s${NC}\n\n" "$label" "$(date '+%Y-%m-%d %H:%M:%S')" "$(hostname)"
+}
+
+step_ok()   { echo -e "  ${GREEN}✓${NC} $1"; }
+step_warn() { echo -e "  ${YELLOW}!${NC} $1"; }
+step_err()  { echo -e "  ${RED}✗${NC} $1" >&2; }
+
+log_event() {
+    local log_file="$1" level="$2" msg="$3"
+    mkdir -p "$(dirname "$log_file")"
+    printf '[%s] [%s] %s\n' "$(date '+%d-%m-%Y %H:%M:%S')" "$level" "$msg" >> "$log_file"
+    if [ -f "$log_file" ] && [ "$(wc -l < "$log_file")" -gt 300 ]; then
+        tail -n 200 "$log_file" > "${log_file}.tmp" && mv "${log_file}.tmp" "$log_file"
+    fi
+}
+
+clean_unit() {
+    echo "$1" | sed -E \
+        -e 's/([0-9.]+)G(iB|B)?/\1 GB/' \
+        -e 's/([0-9.]+)M(iB|B)?/\1 MB/' \
+        -e 's/([0-9.]+)K(iB|B)?/\1 KB/' \
+        -e 's/([0-9.]+)B$/\1 B/'
+}
+
+format_kb() {
+    awk -v kb="${1:-0}" 'BEGIN {
+        if (kb < 0) kb = 0
+        if (kb >= 1048576) printf "%.2f GB", kb / 1048576
+        else if (kb >= 1024) printf "%.1f MB", kb / 1024
+        else printf "%d KB", kb
+    }'
+}
+
+format_bytes() {
+    awk -v b="${1:-0}" 'BEGIN {
+        if (b >= 1073741824) printf "%.2f GB", b / 1073741824
+        else if (b >= 1048576) printf "%.2f MB", b / 1048576
+        else if (b >= 1024) printf "%.1f KB", b / 1024
+        else printf "%d B", b
+    }'
+}
+
+draw_bar() {
+    local pct="${1:-0}"
+    local width="${2:-12}"
+    local filled=$(( (pct * width + 50) / 100 ))
+
+    [ "$pct" -gt 0 ] && [ "$filled" -eq 0 ] && filled=1
+    [ "$filled" -gt "$width" ] && filled=$width
+    local empty=$(( width - filled ))
+
+    local color="$GREEN"
+    if [ "$pct" -ge 85 ]; then color="$RED"
+    elif [ "$pct" -ge 70 ]; then color="$YELLOW"; fi
+
+    local bar="${color}" i
+    for ((i=0; i<filled; i++)); do bar+="■"; done
+    bar+="${DIM}"
+    for ((i=0; i<empty; i++)); do bar+="□"; done
+    bar+="${NC}"
+
+    printf "[%s] %2d%%" "$bar" "$pct"
+}
+
+shorten_docker_status() {
+    local s="$1"
+    s="${s//About a minute/1m}"
+    s="${s//About an hour/1h}"
+    s="${s//Less than a second/<1s}"
+    s="${s// seconds/s}"
+    s="${s// second/s}"
+    s="${s// minutes/m}"
+    s="${s// minute/m}"
+    s="${s// hours/h}"
+    s="${s// hour/h}"
+    s="${s// days/d}"
+    s="${s// day/d}"
+    s="${s// weeks/w}"
+    s="${s// week/w}"
+    s="${s// months/mo}"
+    s="${s// month/mo}"
+    s="${s//(health: starting)/(starting)}"
+    REPLY="$s"
+}

@@ -1,0 +1,150 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=config
+source "$SCRIPT_DIR/config"
+
+LOCK_FILE="/tmp/vaultwarden-backup.lock"
+RETENTION_DAYS=14
+MIN_KEEP=3
+
+load_env() {
+    if [ ! -f "$BACKUP_ENV" ]; then
+        step_err "Missing $BACKUP_ENV (create it with: BACKUP_PASSWORD=\"your_password\")"
+        exit 1
+    fi
+    # shellcheck source=/dev/null
+    source "$BACKUP_ENV"
+    if [ -z "${BACKUP_PASSWORD:-}" ] || [ "$BACKUP_PASSWORD" = "YOUR_STRONG_PASSWORD_HERE" ]; then
+        step_err "BACKUP_PASSWORD is not set in $BACKUP_ENV"
+        exit 1
+    fi
+}
+
+list_backups() {
+    if [ ! -d "$BACKUP_DIR" ]; then
+        step_warn "No backup directory found at $BACKUP_DIR"
+        exit 0
+    fi
+    echo -e "${CYAN}${BOLD}Vaultwarden Backups${NC} ${DIM}($BACKUP_DIR)${NC}"
+    echo -e "${DIM}${DIVIDER_76}${NC}"
+    mapfile -t files < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" -printf '%T@|%s|%TY-%Tm-%Td %TH:%TM|%f\n' 2>/dev/null | sort -t'|' -k1,1nr)
+    if [ "${#files[@]}" -eq 0 ]; then
+        step_warn "No backups found"
+        exit 0
+    fi
+    local total_kb
+    total_kb=$(du -sk "$BACKUP_DIR" 2>/dev/null | awk '{print $1}')
+    for entry in "${files[@]}"; do
+        IFS='|' read -r _ bytes mtime fname <<< "$entry"
+        printf "  %-34s  %-10s  ${DIM}%s${NC}\n" "$fname" "$(format_bytes "$bytes")" "$mtime"
+    done
+    echo -e "${DIM}${DIVIDER_76}${NC}"
+    printf "  Total: ${BOLD}%d${NC} archive(s), %s\n" "${#files[@]}" "$(format_kb "${total_kb:-0}")"
+}
+
+verify_latest() {
+    load_env
+    local latest
+    latest=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -n 1 | awk '{print $2}')
+    if [ -z "$latest" ]; then
+        step_err "No backup archives found in $BACKUP_DIR"
+        exit 1
+    fi
+    if 7z t -p"$BACKUP_PASSWORD" "$latest" >/dev/null 2>&1; then
+        step_ok "Integrity verified: $(basename "$latest")"
+    else
+        step_err "Verification failed: $(basename "$latest")"
+        exit 1
+    fi
+}
+
+case "${1:-}" in
+    -l|--list) list_backups; exit 0 ;;
+    -v|--verify) verify_latest; exit 0 ;;
+    -h|--help)
+        echo "Usage: backup [-l|--list] [-v|--verify]"
+        echo "  (no args)    Create and verify an encrypted Vaultwarden backup"
+        echo "  -l, --list   List saved backups with sizes and timestamps"
+        echo "  -v, --verify Verify decryption & integrity of the latest backup"
+        exit 0
+        ;;
+esac
+
+for bin in sqlite3 7z flock; do
+    if ! command -v "$bin" >/dev/null 2>&1; then
+        step_err "Required command '$bin' not found"
+        log_event "$BACKUP_LOG" "ERROR" "Missing required command: $bin"
+        exit 1
+    fi
+done
+
+if [ ! -d "$VAULTWARDEN_DATA" ]; then
+    step_err "Source directory not found: $VAULTWARDEN_DATA"
+    log_event "$BACKUP_LOG" "ERROR" "Source directory not found: $VAULTWARDEN_DATA"
+    exit 1
+fi
+
+load_env
+mkdir -p "$BACKUP_DIR"
+chmod 700 "$BACKUP_DIR"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    step_warn "Another backup is already running"
+    exit 1
+fi
+
+TIMESTAMP=$(date +"%d%m%Y_%H%M%S")
+BACKUP_FILE="$BACKUP_DIR/vaultwarden_${TIMESTAMP}.7z"
+TMP_ARCHIVE="$BACKUP_DIR/.tmp_vaultwarden_${TIMESTAMP}.7z"
+TMP_DIR=$(mktemp -d)
+trap 'rm -rf "$TMP_DIR" "$TMP_ARCHIVE"' EXIT
+
+if [ -f "$VAULTWARDEN_DATA/db.sqlite3" ]; then
+    sqlite3 "$VAULTWARDEN_DATA/db.sqlite3" ".backup '$TMP_DIR/db.sqlite3'"
+    integrity=$(sqlite3 "$TMP_DIR/db.sqlite3" "PRAGMA integrity_check;" 2>/dev/null || echo "fail")
+    if [ "$integrity" != "ok" ]; then
+        step_err "SQLite integrity check failed ($integrity)"
+        log_event "$BACKUP_LOG" "ERROR" "SQLite integrity check failed ($integrity)"
+        exit 1
+    fi
+fi
+
+cp -r "$VAULTWARDEN_DATA/rsa_key"* "$TMP_DIR/" 2>/dev/null || true
+cp -r "$VAULTWARDEN_DATA/attachments" "$TMP_DIR/" 2>/dev/null || true
+cp -r "$VAULTWARDEN_DATA/sends" "$TMP_DIR/" 2>/dev/null || true
+[ -f "$VAULTWARDEN_DATA/config.json" ] && cp "$VAULTWARDEN_DATA/config.json" "$TMP_DIR/"
+
+(cd "$TMP_DIR" && 7z a -t7z -mhe=on -mx=7 -mmt=on -p"$BACKUP_PASSWORD" "$TMP_ARCHIVE" . >/dev/null)
+
+if ! 7z t -p"$BACKUP_PASSWORD" "$TMP_ARCHIVE" >/dev/null 2>&1; then
+    step_err "Archive integrity check failed; keeping existing backups untouched"
+    log_event "$BACKUP_LOG" "ERROR" "Archive integrity check failed for $BACKUP_FILE"
+    exit 1
+fi
+
+mv "$TMP_ARCHIVE" "$BACKUP_FILE"
+chmod 600 "$BACKUP_FILE"
+
+mapfile -t all_backups < <(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" -printf '%T@ %p\n' 2>/dev/null | sort -nr | awk '{print $2}')
+pruned=0
+if [ "${#all_backups[@]}" -gt "$MIN_KEEP" ]; then
+    cutoff=$(( $(date +%s) - RETENTION_DAYS * 86400 ))
+    for ((i=MIN_KEEP; i<${#all_backups[@]}; i++)); do
+        f="${all_backups[$i]}"
+        f_mtime=$(stat -c %Y "$f" 2>/dev/null || echo "$cutoff")
+        if [ "$f_mtime" -lt "$cutoff" ]; then
+            rm -f "$f"
+            ((pruned++)) || true
+        fi
+    done
+fi
+
+size_h=$(du -h "$BACKUP_FILE" | awk '{print $1}')
+log_event "$BACKUP_LOG" "OK" "Created $(basename "$BACKUP_FILE") (${size_h}), pruned ${pruned} old backup(s)"
+step_ok "Backup created & verified: ${CYAN}$BACKUP_FILE${NC} (${BOLD}${size_h}${NC})"
+if [ "$pruned" -gt 0 ]; then
+    step_ok "Pruned ${pruned} backup(s) older than ${RETENTION_DAYS} days"
+fi

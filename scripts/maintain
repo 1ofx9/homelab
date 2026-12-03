@@ -1,0 +1,168 @@
+#!/bin/bash
+set -u
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=config
+source "$SCRIPT_DIR/config"
+
+AUTO_YES=0
+DRY_RUN=0
+
+for arg in "$@"; do
+    case "$arg" in
+        -y|--yes) AUTO_YES=1 ;;
+        -n|--dry-run) DRY_RUN=1 ;;
+        -h|--help)
+            echo "Usage: maintain [-y|--yes] [-n|--dry-run]"
+            echo "  -y, --yes      Non-interactive mode (skips reboot prompt)"
+            echo "  -n, --dry-run  Preview updates and reclaimable space without modifying anything"
+            exit 0
+            ;;
+    esac
+done
+
+[ "$DRY_RUN" -eq 1 ] && print_banner "${SERVER_NAME} Maintenance (Dry Run)" || print_banner "${SERVER_NAME} System Maintenance"
+echo ""
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    if ! sudo -v; then
+        step_err "Sudo authentication failed. Aborting."
+        exit 1
+    fi
+fi
+
+used_before_kb=$(df -kP / | awk 'NR==2 {print $(NF-3)}')
+
+print_section "1. System Packages (APT)"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    upgradable=$(apt list --upgradable 2>/dev/null | grep -c 'upgradable')
+    upgradable=${upgradable:-0}
+    [ "$upgradable" -gt 0 ] && step_warn "${upgradable} package(s) pending upgrade (dry run)" || step_ok "All system packages are up to date"
+else
+    if sudo apt-get update -qq; then
+        upgradable=$(apt list --upgradable 2>/dev/null | grep -c 'upgradable')
+        upgradable=${upgradable:-0}
+        if [ "$upgradable" -gt 0 ]; then
+            echo -e "  Updating ${BOLD}${upgradable}${NC} package(s)..."
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq; then
+                step_ok "Upgraded $upgradable package(s)"
+            else
+                step_err "APT upgrade encountered an error"
+            fi
+        else
+            step_ok "All system packages are up to date"
+        fi
+
+        sudo DEBIAN_FRONTEND=noninteractive apt-get autoremove --purge -y -qq && step_ok "Removed unused dependencies"
+        sudo apt-get autoclean -qq && step_ok "Cleaned old package cache"
+    else
+        step_err "Failed to refresh APT package lists"
+    fi
+fi
+
+print_section "2. Docker Health & Cleanup"
+
+if command -v docker >/dev/null 2>&1; then
+    unhealthy=$(docker ps --filter "health=unhealthy" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$unhealthy" ]; then
+        step_warn "Unhealthy container(s): ${RED}${unhealthy}${NC}"
+    else
+        step_ok "All health-checked containers are healthy"
+    fi
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        reclaim=$(docker system df 2>/dev/null | awk '/Images|Build Cache/ {printf "%s: %s reclaimable  ", $1, $5}')
+        step_ok "Docker reclaimable preview: ${reclaim:-none}"
+    else
+        dangling_out=$(docker image prune -f 2>/dev/null | awk -F': ' '/Total reclaimed space/ {print $2}')
+        step_ok "Pruned dangling images (${dangling_out:-0B})"
+
+        old_img_out=$(docker image prune -af --filter "until=168h" 2>/dev/null | awk -F': ' '/Total reclaimed space/ {print $2}')
+        step_ok "Pruned unused images older than 7 days (${old_img_out:-0B})"
+
+        build_out=$(docker builder prune -f --filter "until=168h" 2>/dev/null | awk '/^Total:/ {print $2}')
+        step_ok "Pruned old build cache (${build_out:-0B})"
+    fi
+else
+    step_warn "Docker not found, skipping"
+fi
+
+print_section "3. System Logs & Stray Temp"
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    j_size=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -n 1)
+    step_ok "Current journald disk usage: ${j_size:-unknown}"
+else
+    journal_before=$(sudo journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -n 1)
+    if sudo journalctl --vacuum-time=14d >/dev/null 2>&1; then
+        journal_after=$(sudo journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -n 1)
+        step_ok "Journald logs trimmed to 14 days (${journal_before:-?} -> ${journal_after:-?})"
+    else
+        step_warn "Could not trim systemd journal"
+    fi
+
+    if [ -d "$BACKUP_DIR" ]; then
+        stray=$(find "$BACKUP_DIR" -maxdepth 1 -name ".tmp_*" -mtime +1 -print -delete 2>/dev/null | wc -l)
+        [ "$stray" -gt 0 ] && step_ok "Cleaned $stray stray backup temp file(s)"
+    fi
+fi
+
+print_section "4. Backups & Reboot Check"
+
+if [ -d "$BACKUP_DIR" ]; then
+    latest_backup=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" -printf '%T@ %f\n' 2>/dev/null | sort -nr | head -n 1)
+    if [ -n "$latest_backup" ]; then
+        b_epoch=${latest_backup%%.*}
+        b_name=${latest_backup#* }
+        b_age_hrs=$(( ( $(date +%s) - b_epoch ) / 3600 ))
+        b_size=$(du -sh "$BACKUP_DIR/$b_name" 2>/dev/null | awk '{print $1}')
+        if [ "$b_age_hrs" -le 36 ]; then
+            step_ok "Latest Vaultwarden backup: ${b_name} (${b_size}, ${b_age_hrs}h ago)"
+        else
+            step_warn "Vaultwarden backup is ${b_age_hrs}h old (${b_name}) — check cron!"
+        fi
+    else
+        step_warn "No Vaultwarden backup archives found in $BACKUP_DIR"
+    fi
+else
+    step_warn "Backup directory $BACKUP_DIR not found"
+fi
+
+if [ -f /var/run/reboot-required ]; then
+    step_warn "${YELLOW}${BOLD}System reboot required${NC} (kernel or core libraries updated)"
+    if [ -f /var/run/reboot-required.pkgs ]; then
+        pkgs=$(tr '\n' ' ' < /var/run/reboot-required.pkgs | sed 's/ $//')
+        echo -e "    ${DIM}Packages: ${pkgs}${NC}"
+    fi
+else
+    step_ok "No system reboot required"
+fi
+
+avail_after_kb=$(df -kP / | awk 'NR==2 {print $(NF-2)}')
+used_after_kb=$(df -kP / | awk 'NR==2 {print $(NF-3)}')
+freed_kb=$(( used_before_kb - used_after_kb ))
+
+echo ""
+echo "${BLUE}${BOLD}${DIVIDER_76}${NC}"
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo -e "  ${CYAN}${BOLD}Dry run complete.${NC} Free on /: ${BOLD}$(format_kb "$avail_after_kb")${NC}"
+elif [ "$freed_kb" -gt 0 ]; then
+    echo -e "  ${GREEN}${BOLD}Done!${NC} Reclaimed ${GREEN}$(format_kb "$freed_kb")${NC} | Free on /: ${BOLD}$(format_kb "$avail_after_kb")${NC}"
+else
+    echo -e "  ${GREEN}${BOLD}Done!${NC} Free on /: ${BOLD}$(format_kb "$avail_after_kb")${NC}"
+fi
+printf "${DIM}  Completed: %s | Host: %s${NC}\n\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$(hostname)"
+
+[ "$DRY_RUN" -eq 0 ] && log_event "$MAINTAIN_LOG" "OK" "Maintenance complete; freed $(format_kb "$freed_kb")"
+
+if [ "$DRY_RUN" -eq 0 ] && [ "$AUTO_YES" -eq 0 ] && [ -f /var/run/reboot-required ]; then
+    printf "  ${YELLOW}${BOLD}Reboot required.${NC} Reboot server now? [y/N]: "
+    read -r confirm_reboot
+    if [[ "$confirm_reboot" =~ ^([Yy]|[Yy][Ee][Ss])$ ]]; then
+        echo -e "  ${YELLOW}Rebooting now...${NC}"
+        sudo reboot
+    else
+        echo -e "  ${DIM}Reboot skipped. Run 'sudo reboot' whenever you're ready.${NC}\n"
+    fi
+fi

@@ -1,0 +1,258 @@
+#!/bin/bash
+set -u
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=config
+source "$SCRIPT_DIR/config"
+
+FAST_MODE=0
+for arg in "$@"; do
+    case "$arg" in
+        -f|--fast) FAST_MODE=1 ;;
+        -h|--help)
+            echo "Usage: status [-f|--fast]"
+            echo "  -f, --fast  Skip slow media/downloads disk scans"
+            exit 0
+            ;;
+    esac
+done
+
+print_banner "${SERVER_NAME} Status"
+
+apt_tmp=""
+tmp_res=""
+trap 'rm -rf "${apt_tmp:-}" "${tmp_res:-}"' EXIT INT TERM
+
+print_section "Host & Network"
+
+uptime_str=$(uptime -p 2>/dev/null | sed 's/up //')
+kernel_str=$(uname -r 2>/dev/null)
+distro_str=$(grep -oP 'PRETTY_NAME="\K[^"]+' /etc/os-release 2>/dev/null || echo "Linux")
+lan_ip=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}')
+
+printf "  %-16s: %s ${DIM}(%s)${NC}\n" "System" "$distro_str" "$kernel_str"
+printf "  %-16s: %s\n" "Uptime" "${uptime_str:-N/A}"
+printf "  %-16s: %s\n" "Local IP" "${lan_ip:-N/A}"
+
+if ip link show tailscale0 >/dev/null 2>&1; then
+    ts_ip=$(tailscale ip -4 2>/dev/null || echo "$FALLBACK_TS_IP")
+    printf "  %-16s: ${GREEN}%s${NC} ${DIM}(tailscale0)${NC}\n" "Tailscale IP" "${ts_ip:-Connected}"
+else
+    printf "  %-16s: ${RED}Disconnected${NC}\n" "Tailscale"
+fi
+
+cert_file=$(find "$DATA_DIR/caddy" -name "*.crt" 2>/dev/null | head -n 1)
+if [ -f "$cert_file" ]; then
+    ssl_epoch=$(openssl x509 -enddate -noout -in "$cert_file" 2>/dev/null | cut -d= -f2 | xargs -I{} date -d "{}" +%s 2>/dev/null)
+else
+    ssl_epoch=$(echo | openssl s_client -servername "${DOMAIN}" -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null | cut -d= -f2 | xargs -I{} date -d "{}" +%s 2>/dev/null)
+fi
+
+if [ -n "${ssl_epoch:-}" ]; then
+    now_epoch=$(date +%s)
+    days_left=$(( (ssl_epoch - now_epoch) / 86400 ))
+    ssl_color="$GREEN"
+    [ "$days_left" -le 30 ] && ssl_color="$YELLOW"
+    [ "$days_left" -le 7 ] && ssl_color="$RED"
+    printf "  %-16s: ${ssl_color}Valid (*.%s)${NC} ${DIM}(%d days remaining)${NC}\n" "Wildcard SSL" "$DOMAIN" "$days_left"
+fi
+
+if [ -f /var/run/reboot-required ]; then
+    printf "  %-16s: ${YELLOW}${BOLD}Reboot required${NC}\n" "System State"
+else
+    printf "  %-16s: ${GREEN}Up & clean${NC}\n" "System State"
+fi
+
+print_section "System & Hardware"
+
+read -r ram_used_mb ram_total_mb < <(free -m 2>/dev/null | awk '/^Mem:/ {print $3, $2}')
+if [ -n "${ram_total_mb:-}" ] && [ "$ram_total_mb" -gt 0 ]; then
+    ram_pct=$(( ram_used_mb * 100 / ram_total_mb ))
+    ram_human=$(awk -v u="$ram_used_mb" -v t="$ram_total_mb" 'BEGIN {printf "%.1f GB / %.1f GB", u/1024, t/1024}')
+    printf "  %-16s: %-22s %s\n" "Memory (RAM)" "$ram_human" "$(draw_bar $ram_pct 12)"
+fi
+
+cpu_load=$(awk '{print $1, $2, $3}' /proc/loadavg 2>/dev/null)
+[ -n "$cpu_load" ] && printf "  %-16s: %s ${DIM}(1m, 5m, 15m)${NC}\n" "CPU Load" "$cpu_load"
+
+cpu_temp=$(sensors 2>/dev/null | awk '/Tctl:/ {print $2}')
+gpu_temp=$(sensors 2>/dev/null | awk '/edge:/ {print $2}')
+nvme_temp=$(sensors 2>/dev/null | awk '/Composite:/ {print $2}')
+bat_cap=$(cat /sys/class/power_supply/BAT0/capacity 2>/dev/null)
+bat_stat=$(cat /sys/class/power_supply/BAT0/status 2>/dev/null)
+
+sensor_str=""
+[ -n "$cpu_temp" ] && sensor_str+="CPU: ${BOLD}${cpu_temp}${NC}  "
+[ -n "$gpu_temp" ] && sensor_str+="GPU: ${BOLD}${gpu_temp}${NC}  "
+[ -n "$nvme_temp" ] && sensor_str+="NVMe: ${BOLD}${nvme_temp}${NC}  "
+[ -n "$bat_cap" ] && sensor_str+="Power: ${BOLD}${bat_stat} (${bat_cap}%)${NC}"
+[ -n "$sensor_str" ] && echo -e "  Thermals        : ${sensor_str}"
+
+apt_tmp=$(mktemp)
+(apt list --upgradable 2>/dev/null | grep -c 'upgradable' > "$apt_tmp") &
+apt_pid=$!
+
+print_section "Service Endpoints"
+
+if command -v docker >/dev/null 2>&1; then
+    while IFS='|' read -r cname curl_lbl; do
+        if [[ "$curl_lbl" =~ ^https?:// ]]; then
+            SERVICE_URLS["$cname"]="$curl_lbl"
+        fi
+    done < <(docker ps -a --format '{{.Names}}|{{.Label "dev.dozzle.url"}}' 2>/dev/null)
+fi
+
+for s in "${!SERVICE_URLS[@]}"; do
+    found=0
+    if [ "${#SERVICE_ORDER[@]}" -gt 0 ]; then
+        for o in "${SERVICE_ORDER[@]}"; do
+            if [ "$o" = "$s" ]; then found=1; break; fi
+        done
+    fi
+    [ "$found" -eq 0 ] && SERVICE_ORDER+=("$s")
+done
+
+if [ "${#SERVICE_ORDER[@]}" -eq 0 ]; then
+    echo -e "  ${DIM}No endpoints configured in config.env or via dev.dozzle.url labels${NC}"
+else
+    tmp_res=$(mktemp -d)
+    pids=()
+
+    for name in "${SERVICE_ORDER[@]}"; do
+        url="${SERVICE_URLS[$name]:-}"
+        if [ -n "$url" ]; then
+            (
+                res=$(curl -k -s -L -o /dev/null -w "%{http_code} %{time_total}" --max-time 3 "$url" 2>/dev/null)
+                echo "$res" > "$tmp_res/$name"
+            ) &
+            pids+=($!)
+        fi
+    done
+
+    wait "${pids[@]}" 2>/dev/null
+
+    for name in "${SERVICE_ORDER[@]}"; do
+        url="${SERVICE_URLS[$name]:-}"
+        if [ -n "$url" ]; then
+            res=$(cat "$tmp_res/$name" 2>/dev/null)
+            read -r code time_s <<< "$res"
+            ms_val=$(awk -v t="${time_s:-0}" 'BEGIN {printf "%.0f", t * 1000}')
+            time_ms="${ms_val}ms"
+
+            lat_color="$GREEN"
+            [ "$ms_val" -ge 100 ] && lat_color="$YELLOW"
+            [ "$ms_val" -ge 300 ] && lat_color="$RED"
+
+            lat_fmt=$(printf "%-6s" "($time_ms)")
+            name_fmt=$(printf "%-24s" "$name")
+
+            if [[ "$code" =~ ^(200|301|302|307|308)$ ]]; then
+                echo -e "  ${name_fmt} ${GREEN}Online${NC}  HTTP $(printf '%-3s' "$code")  ${lat_color}${lat_fmt}${NC} ${CYAN}${url}${NC}"
+            elif [[ "$code" =~ ^(401|403)$ ]]; then
+                echo -e "  ${name_fmt} ${GREEN}Auth${NC}    HTTP $(printf '%-3s' "$code")  ${lat_color}${lat_fmt}${NC} ${CYAN}${url}${NC}"
+            else
+                echo -e "  ${name_fmt} ${RED}Offline${NC} $(printf '%-8s' "${code:-FAIL}")  ${DIM}(-)   ${NC} ${CYAN}${url}${NC}"
+            fi
+        fi
+    done
+
+    rm -rf "$tmp_res"
+fi
+
+print_section "Containers"
+
+if command -v docker >/dev/null 2>&1; then
+    total_c=$(docker ps -a -q 2>/dev/null | wc -l)
+    running_c=$(docker ps -q 2>/dev/null | wc -l)
+    stopped_c=$((total_c - running_c))
+
+    printf "  Engine Status   : %s running, %s stopped (%s total)\n\n" \
+           "${GREEN}${running_c}${NC}" \
+           "$([ "$stopped_c" -gt 0 ] && echo "${RED}${stopped_c}${NC}" || echo "0")" \
+           "$total_c"
+
+    printf "  ${BOLD}%-24s %-22s %s${NC}\n" "NAME" "STATUS" "IMAGE"
+    while IFS='|' read -r name status image; do
+        [ -z "$name" ] && continue
+        shorten_docker_status "$status"
+        clean_status="$REPLY"
+
+        s_color="$YELLOW"
+        if [[ "$status" =~ ^Up ]]; then
+            [[ "$status" =~ \(unhealthy\) ]] && s_color="$RED" || s_color="$GREEN"
+        elif [[ "$status" =~ ^Exited|^Dead ]]; then
+            s_color="$RED"
+        fi
+
+        printf "  ${CYAN}%-24s${NC} ${s_color}%-22s${NC} ${DIM}%s${NC}\n" "$name" "${clean_status:0:22}" "$image"
+    done < <(docker ps -a --format "{{.Names}}|{{.Status}}|{{.Image}}" 2>/dev/null | sort -t'|' -k1,1)
+fi
+
+print_section "Storage & Backups"
+
+read -r disk_total disk_used disk_avail disk_pct < <(df -hP / 2>/dev/null | awk 'NR==2 {print $(NF-4), $(NF-3), $(NF-2), $(NF-1)}' | tr -d '%')
+if [ -n "${disk_total:-}" ]; then
+    printf "  Root Disk (/)   : %s / %s (Free: %s) %s\n" \
+        "$(clean_unit "$disk_used")" "$(clean_unit "$disk_total")" "$(clean_unit "$disk_avail")" "$(draw_bar "${disk_pct:-0}" 12)"
+fi
+
+d_size=$(docker system df 2>/dev/null | awk '/Images/ {print $4}')
+[ -n "$d_size" ] && printf "  Docker Images   : %s\n" "$(clean_unit "$d_size")"
+
+if [ -d "$BACKUP_DIR" ]; then
+    backup_size=$(du -sh "$BACKUP_DIR" 2>/dev/null | awk '{print $1}')
+    backup_count=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" 2>/dev/null | wc -l)
+    latest_epoch=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "vaultwarden_*.7z" -printf '%T@\n' 2>/dev/null | sort -nr | head -n 1)
+    age_tag=""
+    if [ -n "$latest_epoch" ]; then
+        age_hrs=$(( ( $(date +%s) - ${latest_epoch%%.*} ) / 3600 ))
+        [ "$age_hrs" -le 36 ] && age_tag="${GREEN}latest ${age_hrs}h ago${NC}" || age_tag="${YELLOW}latest ${age_hrs}h ago${NC}"
+    else
+        age_tag="${RED}none${NC}"
+    fi
+    printf "  Vault Backups   : %s (%s archives, %b) in %s\n" \
+        "$(clean_unit "$backup_size")" "$backup_count" "$age_tag" "${BACKUP_DIR/#$HOME/\~}"
+fi
+
+if [ "$FAST_MODE" -eq 0 ]; then
+    if [ -d "$MEDIA_DIR" ]; then
+        music_size=$(du -sh "$MEDIA_DIR" 2>/dev/null | awk '{print $1}')
+        track_count=$(find "$MEDIA_DIR" -type f \( -name "*.mp3" -o -name "*.flac" -o -name "*.m4a" -o -name "*.ogg" \) 2>/dev/null | wc -l)
+        printf "  Music Media     : %s (%s tracks) in %s\n" "$(clean_unit "$music_size")" "$track_count" "${MEDIA_DIR/#$HOME/\~}"
+    fi
+
+    if [ -d "$DOWNLOAD_DIR" ]; then
+        dl_size=$(du -sh "$DOWNLOAD_DIR" 2>/dev/null | awk '{print $1}')
+        file_count=$(find "$DOWNLOAD_DIR" -type f 2>/dev/null | wc -l)
+        printf "  Downloads       : %s (%s files) in %s\n" "$(clean_unit "$dl_size")" "$file_count" "${DOWNLOAD_DIR/#$HOME/\~}"
+    fi
+
+    if [ -d "$DATA_DIR" ]; then
+        total_data=$(du -sh "$DATA_DIR" 2>/dev/null | awk '{print $1}')
+        printf "  App Data        : %s in %s\n" "${GREEN}${BOLD}$(clean_unit "$total_data")${NC}" "${DATA_DIR/#$HOME/\~}"
+
+        mapfile -t subdirs < <(du -sk "$DATA_DIR"/* 2>/dev/null | sort -k1,1nr | awk '{print $2}')
+        total_subs=${#subdirs[@]}
+        idx=0
+        for sub in "${subdirs[@]}"; do
+            ((idx++))
+            sub_name=$(basename "$sub")
+            sub_size=$(clean_unit "$(du -sh "$sub" 2>/dev/null | awk '{print $1}')")
+            if [ "$idx" -eq "$total_subs" ]; then
+                printf "    └── %-20s %s\n" "$sub_name" "$sub_size"
+            else
+                printf "    ├── %-20s %s\n" "$sub_name" "$sub_size"
+            fi
+        done
+    fi
+fi
+
+wait "$apt_pid" 2>/dev/null || true
+pending_apt=$(<"$apt_tmp")
+rm -f "$apt_tmp"
+if [ "${pending_apt:-0}" -gt 0 ]; then
+    echo ""
+    printf "  ${YELLOW}! %s APT package update(s) available${NC} ${DIM}(run 'maintain')${NC}\n" "$pending_apt"
+fi
+
+print_footer "Report Generated"
