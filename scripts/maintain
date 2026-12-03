@@ -45,7 +45,7 @@ else
         upgradable=${upgradable:-0}
         if [ "$upgradable" -gt 0 ]; then
             echo -e "  Updating ${BOLD}${upgradable}${NC} package(s)..."
-            if sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq; then
+            if sudo DEBIAN_FRONTEND=noninteractive apt-get upgrade --with-new-pkgs -y -qq -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"; then
                 step_ok "Upgraded $upgradable package(s)"
             else
                 step_err "APT upgrade encountered an error"
