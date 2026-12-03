@@ -11,15 +11,38 @@ show_help() {
     echo "Usage: backup [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  (no args)     Create, verify, and prune Vaultwarden backups"
+    echo "  (no args)     Create, verify, prune, and sync Vaultwarden backups"
     echo "  -l, --list    List saved backup archives with sizes and timestamps"
     echo "  -v, --verify  Test decryption and integrity of the latest archive"
+    echo "  -s, --sync    Sync existing local backups to CLOUD_BACKUP_DEST via rclone"
     echo "  -h, --help    Show this help message"
 }
 
 LOCK_FILE="/tmp/vaultwarden-backup.lock"
 RETENTION_DAYS=14
 MIN_KEEP=3
+
+sync_cloud() {
+    if [ -z "${CLOUD_BACKUP_DEST:-}" ]; then
+        return 0
+    fi
+    if [ ! -d "$BACKUP_DIR" ]; then
+        step_warn "No backup directory found at $BACKUP_DIR"
+        return 0
+    fi
+    if ! command -v rclone >/dev/null 2>&1; then
+        step_warn "CLOUD_BACKUP_DEST is set, but 'rclone' is not installed"
+        return 0
+    fi
+    [ -t 1 ] && echo -e "  ${DIM}Syncing to ${CLOUD_BACKUP_DEST}...${NC}"
+    if rclone sync "$BACKUP_DIR" "$CLOUD_BACKUP_DEST" --include "vaultwarden_*.7z" --quiet; then
+        log_event "$BACKUP_LOG" "OK" "Synced backups to $CLOUD_BACKUP_DEST"
+        step_ok "Synced to cloud: ${CYAN}${CLOUD_BACKUP_DEST}${NC}"
+    else
+        log_event "$BACKUP_LOG" "WARN" "Cloud sync failed ($CLOUD_BACKUP_DEST)"
+        step_warn "Cloud sync failed (local backup is safe)"
+    fi
+}
 
 load_env() {
     if [ ! -f "$BACKUP_ENV" ]; then
@@ -80,6 +103,14 @@ case "${1:-}" in
     "") ;;
     -l|--list) list_backups; exit 0 ;;
     -v|--verify) verify_latest; exit 0 ;;
+    -s|--sync)
+        if [ -z "${CLOUD_BACKUP_DEST:-}" ]; then
+            step_warn "CLOUD_BACKUP_DEST is not set in $LOCAL_CONFIG"
+            exit 1
+        fi
+        sync_cloud
+        exit 0
+        ;;
     -h|--help) show_help; exit 0 ;;
     *) unknown_flag "backup" "$1" ;;
 esac
@@ -108,7 +139,7 @@ if ! flock -n 9; then
     exit 1
 fi
 
-TIMESTAMP=$(date +"%d%m%Y_%H%M%S")
+TIMESTAMP=$(date +"%d%m%Y")
 BACKUP_FILE="$BACKUP_DIR/vaultwarden_${TIMESTAMP}.7z"
 TMP_ARCHIVE="$BACKUP_DIR/.tmp_vaultwarden_${TIMESTAMP}.7z"
 TMP_DIR=$(mktemp -d)
@@ -160,3 +191,4 @@ step_ok "Backup created & verified: ${CYAN}$BACKUP_FILE${NC} (${BOLD}${size_h}${
 if [ "$pruned" -gt 0 ]; then
     step_ok "Pruned ${pruned} backup(s) older than ${RETENTION_DAYS} days"
 fi
+sync_cloud

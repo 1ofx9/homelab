@@ -43,6 +43,7 @@ fi
 : "${VAULTWARDEN_DATA:=$DATA_DIR/vaultwarden}"
 : "${BACKUP_LOG:=$STATE_DIR/backup.log}"
 : "${MAINTAIN_LOG:=$STATE_DIR/maintain.log}"
+: "${CLOUD_BACKUP_DEST:=}"
 
 if ! declare -p SERVICE_ORDER >/dev/null 2>&1; then
     declare -ga SERVICE_ORDER=()

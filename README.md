@@ -36,6 +36,7 @@ Runtime configuration, secrets, logs, and backup archives are stored outside the
 - `p7zip-full` or `7zip` (AES-256 encrypted archives)
 - `curl` and `openssl` (endpoint and TLS certificate checks)
 - `lm-sensors` (optional, for CPU/GPU/NVMe temperatures in `status`)
+- `rclone` (optional, for off-site backup sync via `CLOUD_BACKUP_DEST`)
 
 Install on Debian:
 
@@ -86,6 +87,7 @@ chmod 600 ~/.config/homelab/backup.env
 | `DOWNLOAD_DIR` | `$HOMELAB_DIR/downloads` | Downloads directory scanned by `status` |
 | `BACKUP_DIR` | `$HOME/backups/vaultwarden` | Destination directory for encrypted Vaultwarden archives |
 | `VAULTWARDEN_DATA` | `$DATA_DIR/vaultwarden` | Source Vaultwarden data directory for `backup` |
+| `CLOUD_BACKUP_DEST` | *(empty)* | Optional `rclone` remote path (e.g. `gdrive:homelab-backups/vaultwarden`) |
 | `SERVICE_ORDER` | `()` | Ordered array of container names checked in `status` |
 | `SERVICE_URLS` | `()` | Associative array mapping container names to HTTPS URLs |
 
@@ -136,15 +138,17 @@ Creates a verified, AES-256 encrypted backup of Vaultwarden using `flock` to pre
 
 1. Snapshots `db.sqlite3` safely while Vaultwarden is running using `sqlite3 .backup` and runs `PRAGMA integrity_check;`.
 2. Copies `rsa_key*`, `attachments/`, `sends/`, and `config.json`.
-3. Compresses everything into a hidden temporary archive (`-t7z -mhe=on -mx=7 -mmt=on`), tests the archive with `7z t`, and atomically moves it to `vaultwarden_DDMMYYYY_HHMMSS.7z` (`chmod 600`).
+3. Compresses everything into a hidden temporary archive (`-t7z -mhe=on -mx=7 -mmt=on`), tests the archive with `7z t`, and atomically moves it to `vaultwarden_DDMMYYYY.7z` (`chmod 600`).
 4. Prunes archives older than 14 days while always keeping at least the 3 newest backups.
-5. Logs results to `~/.local/state/homelab/backup.log`.
+5. Syncs `.7z` archives to `CLOUD_BACKUP_DEST` via `rclone` if configured.
+6. Logs results to `~/.local/state/homelab/backup.log`.
 
 ```text
-Usage: backup [-l|--list] [-v|--verify] [-h|--help]
-  (no args)     Create, verify, and prune Vaultwarden backups
+Usage: backup [-l|--list] [-v|--verify] [-s|--sync] [-h|--help]
+  (no args)     Create, verify, prune, and sync Vaultwarden backups
   -l, --list    List saved backup archives with sizes and timestamps
   -v, --verify  Test decryption and integrity of the latest archive
+  -s, --sync    Sync existing local backups to CLOUD_BACKUP_DEST via rclone
   -h, --help    Show help
 ```
 
@@ -167,5 +171,5 @@ scp user@<SERVER_IP>:~/backups/vaultwarden/vaultwarden_*.7z ./
 2. Test or extract the archive using 7-Zip and the password from `~/.config/homelab/backup.env`:
 
 ```bash
-7z x vaultwarden_DDMMYYYY_HHMMSS.7z -o./restore
+7z x vaultwarden_DDMMYYYY.7z -o./restore
 ```
