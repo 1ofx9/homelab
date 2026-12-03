@@ -5,15 +5,22 @@ SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=config
 source "$SCRIPT_DIR/config"
 
+show_help() {
+    echo -e "${CYAN}${BOLD}status${NC} - System, SSL, endpoint, container, and storage report"
+    echo ""
+    echo "Usage: status [OPTIONS]"
+    echo ""
+    echo "Options:"
+    echo "  -f, --fast    Skip slow media, downloads, and app-data scans"
+    echo "  -h, --help    Show this help message"
+}
+
 FAST_MODE=0
 for arg in "$@"; do
     case "$arg" in
         -f|--fast) FAST_MODE=1 ;;
-        -h|--help)
-            echo "Usage: status [-f|--fast]"
-            echo "  -f, --fast  Skip slow media/downloads disk scans"
-            exit 0
-            ;;
+        -h|--help) show_help; exit 0 ;;
+        *) unknown_flag "status" "$arg" ;;
     esac
 done
 

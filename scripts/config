@@ -86,6 +86,13 @@ step_ok()   { echo -e "  ${GREEN}✓${NC} $1"; }
 step_warn() { echo -e "  ${YELLOW}!${NC} $1"; }
 step_err()  { echo -e "  ${RED}✗${NC} $1" >&2; }
 
+unknown_flag() {
+    local cmd="$1" flag="$2"
+    step_err "Unknown option: ${flag}"
+    echo -e "  ${DIM}Hint: run '${cmd} -h' to see valid flags and usage.${NC}" >&2
+    exit 1
+}
+
 log_event() {
     local log_file="$1" level="$2" msg="$3"
     mkdir -p "$(dirname "$log_file")"
@@ -163,3 +170,8 @@ shorten_docker_status() {
     s="${s//(health: starting)/(starting)}"
     REPLY="$s"
 }
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    echo -e "${CYAN}${BOLD}config${NC} - shared library sourced by status, dps, maintain, and backup."
+    echo -e "  ${DIM}Local overrides: $LOCAL_CONFIG${NC}"
+fi

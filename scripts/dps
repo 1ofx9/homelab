@@ -5,6 +5,17 @@ SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=config
 source "$SCRIPT_DIR/config"
 
+show_help() {
+    echo -e "${CYAN}${BOLD}dps${NC} - Sorted Docker container and resource table"
+    echo ""
+    echo "Usage: dps [OPTIONS]"
+    echo ""
+    echo "Options:"
+    echo "  -f, --fast    Skip live docker stats sampling for instant output"
+    echo "  -w, --watch   Refresh every 2 seconds (press 'q' to quit, 'r' to refresh)"
+    echo "  -h, --help    Show this help message"
+}
+
 FAST_MODE=0
 WATCH_MODE=0
 
@@ -12,12 +23,8 @@ for arg in "$@"; do
     case "$arg" in
         -f|--fast) FAST_MODE=1 ;;
         -w|--watch) WATCH_MODE=1 ;;
-        -h|--help)
-            echo "Usage: dps [-f|--fast] [-w|--watch]"
-            echo "  -f, --fast   Skip live CPU/RAM stats for instant output"
-            echo "  -w, --watch  Refresh live every 2 seconds (Ctrl+C to exit)"
-            exit 0
-            ;;
+        -h|--help) show_help; exit 0 ;;
+        *) unknown_flag "dps" "$arg" ;;
     esac
 done
 
@@ -182,10 +189,12 @@ render_dps() {
     [ "$unhealthy_c" -gt 0 ] && status_summary+=", ${RED}${unhealthy_c} unhealthy${NC}"
 
     if [ "$FAST_MODE" -eq 0 ]; then
-        output+="  ${status_summary} ${DIM}|${NC} CPU: ${BOLD}${total_cpu}%${NC} ${DIM}|${NC} RAM: ${BOLD}${total_mem_fmt}${NC} ${DIM}| $(date '+%H:%M:%S')${NC}"$'\n'
+        output+="  ${status_summary} ${DIM}|${NC} CPU: ${BOLD}${total_cpu}%${NC} ${DIM}|${NC} RAM: ${BOLD}${total_mem_fmt}${NC} ${DIM}| $(date '+%H:%M:%S')${NC}"
     else
-        output+="  ${status_summary} ${DIM}| fast mode | $(date '+%H:%M:%S')${NC}"$'\n'
+        output+="  ${status_summary} ${DIM}| fast mode | $(date '+%H:%M:%S')${NC}"
     fi
+    [ "$WATCH_MODE" -eq 1 ] && output+=" ${DIM}| q: quit, r: refresh${NC}"
+    output+=$'\n'
 
     if [ "$WATCH_MODE" -eq 1 ]; then
         printf '\033[H\033[2J%s' "$output"
@@ -203,7 +212,11 @@ if [ "$WATCH_MODE" -eq 1 ]; then
     tput civis 2>/dev/null || true
     while true; do
         render_dps
-        sleep 2
+        key=""
+        read -rsn1 -t 2 key || true
+        case "$key" in
+            q|Q) break ;;
+        esac
     done
 else
     render_dps

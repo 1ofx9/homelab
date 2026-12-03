@@ -5,6 +5,18 @@ SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # shellcheck source=config
 source "$SCRIPT_DIR/config"
 
+show_help() {
+    echo -e "${CYAN}${BOLD}backup${NC} - Encrypted Vaultwarden snapshot, verification, and pruning"
+    echo ""
+    echo "Usage: backup [OPTIONS]"
+    echo ""
+    echo "Options:"
+    echo "  (no args)     Create, verify, and prune Vaultwarden backups"
+    echo "  -l, --list    List saved backup archives with sizes and timestamps"
+    echo "  -v, --verify  Test decryption and integrity of the latest archive"
+    echo "  -h, --help    Show this help message"
+}
+
 LOCK_FILE="/tmp/vaultwarden-backup.lock"
 RETENTION_DAYS=14
 MIN_KEEP=3
@@ -60,16 +72,16 @@ verify_latest() {
     fi
 }
 
+if [ "$#" -gt 1 ]; then
+    unknown_flag "backup" "$2"
+fi
+
 case "${1:-}" in
+    "") ;;
     -l|--list) list_backups; exit 0 ;;
     -v|--verify) verify_latest; exit 0 ;;
-    -h|--help)
-        echo "Usage: backup [-l|--list] [-v|--verify]"
-        echo "  (no args)    Create and verify an encrypted Vaultwarden backup"
-        echo "  -l, --list   List saved backups with sizes and timestamps"
-        echo "  -v, --verify Verify decryption & integrity of the latest backup"
-        exit 0
-        ;;
+    -h|--help) show_help; exit 0 ;;
+    *) unknown_flag "backup" "$1" ;;
 esac
 
 for bin in sqlite3 7z flock; do

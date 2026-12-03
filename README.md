@@ -110,7 +110,7 @@ Displays an alphabetically sorted Docker container table with shortened uptime/h
 ```text
 Usage: dps [-f|--fast] [-w|--watch] [-h|--help]
   -f, --fast    Skip live docker stats sampling for instant output
-  -w, --watch   Refresh the table every 2 seconds (Ctrl+C to exit)
+  -w, --watch   Refresh the table every 2 seconds (press 'q' to quit, 'r' to refresh)
   -h, --help    Show help
 ```
 
